@@ -30,6 +30,12 @@ OLLAMA_MODEL      = os.getenv("OLLAMA_MODEL", "gpt-oss:120b")
 OLLAMA_CODE_MODEL = os.getenv("OLLAMA_CODE_MODEL", "kimi-k2.7-code")
 OLLAMA_TIMEOUT_S  = int(os.getenv("OLLAMA_TIMEOUT_S", "180"))
 
+# Groq retires models without notice: llama-3.3-70b-versatile was hardcoded here
+# and began answering 404, which took the whole pipeline down at A2. gpt-oss-120b
+# is the same weights Ledger runs on Ollama, so a fallback to it changes the
+# provider and not the model. Overridable so the next retirement is a config change.
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+
 
 def _ollama_config():
     """
@@ -113,6 +119,9 @@ def call_llm(
     groq_key = os.getenv("GROQ_API_KEY", "")
     gemini_key = os.getenv("GEMINI_API_KEY", "")
     ollama = _ollama_config()
+    # Why each configured provider failed, so the final error can say so instead
+    # of claiming nothing is configured.
+    failures = []
 
     # -- Ollama first: local if configured, hosted otherwise ------------------
     if ollama:
@@ -157,6 +166,7 @@ def call_llm(
                             "[%s] %s unavailable (HTTP %s) — trying the next model",
                             ollama["label"], model_name, status,
                         )
+                        failures.append(f"{ollama['label']}/{model_name}: HTTP {status}")
                         unavailable = True
                         break
                     logger.warning(
@@ -165,6 +175,8 @@ def call_llm(
                     )
                     if attempt < retries - 1:
                         time.sleep(2 ** attempt)
+                    else:
+                        failures.append(f"{ollama['label']}/{model_name}: {e}")
 
             if not unavailable:
                 # The model exists but kept erroring; another candidate will not help.
@@ -182,7 +194,7 @@ def call_llm(
                     {"role": "user",   "content": user_prompt},
                 ]
                 kwargs = {
-                    "model": "llama-3.3-70b-versatile",
+                    "model": GROQ_MODEL,
                     "messages": messages,
                     "temperature": temperature,
                     "max_tokens": max_tokens,
@@ -205,13 +217,18 @@ def call_llm(
                     tokens=tokens,
                     latency_ms=latency,
                     session_id=session_id,
-                    model="groq/llama-3.3-70b-versatile"
+                    model="groq/" + GROQ_MODEL
                 )
                 
                 return text.strip(), tokens
 
             except Exception as e:
                 logger.warning(f"[Groq] attempt {attempt+1} failed: {e}")
+                # A retired model or a bad key will not recover on retry.
+                status = getattr(e, "status_code", None)
+                if status in (401, 403, 404) or attempt == retries - 1:
+                    failures.append(f"groq/{GROQ_MODEL}: {e}")
+                    break
                 time.sleep(2 ** attempt)
 
     # ── Fallback to Gemini ────────────────────────────────────────────────────
@@ -243,9 +260,17 @@ def call_llm(
                 return text.strip(), tokens
             except Exception as e:
                 logger.warning(f"[Gemini] attempt {attempt+1} failed: {e}")
+                if attempt == retries - 1:
+                    failures.append(f"gemini: {e}")
+                    break
                 time.sleep(2 ** attempt)
 
     # ── No LLM available — raise clear error ─────────────────────────────────
+    if failures:
+        raise RuntimeError(
+            "Every configured model provider failed:\n  "
+            + "\n  ".join(f[:300] for f in failures)
+        )
     raise RuntimeError(
         "No model available. Set one of these in backend/.env:\n"
         "  OLLAMA_HOST=http://localhost:11434   (fully local, no data leaves the machine)\n"
