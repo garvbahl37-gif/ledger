@@ -28,7 +28,7 @@ fpdf2==2.8.4
 # ── Model providers ───────────────────────────────────────────────────────────
 # Ollama is reached over plain HTTP, so it needs nothing beyond requests.
 requests==2.32.3
-groq==0.4.2
+groq==1.7.0
 
 # ── Telemetry ─────────────────────────────────────────────────────────────────
 sqlalchemy==2.0.28
