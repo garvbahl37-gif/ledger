@@ -11,26 +11,51 @@ import { cn } from '../lib/cn'
  * a hosted build gets a working-looking upload screen and a network error a
  * click later. Better to say up front what is missing and how to supply it.
  */
+/*
+ * The hosted engine sleeps after a quarter-hour idle and takes up to about a
+ * minute to come back. One short check reported that as "not reachable" and
+ * never looked again, so the first visitor after a quiet spell was told the
+ * engine was missing while it was in fact starting. Keep asking until it has
+ * had the whole wake-up window; only a silence longer than that means down.
+ */
+const WAKE_BUDGET_MS = 90_000
+const ATTEMPT_TIMEOUT_MS = 10_000
+const RETRY_GAP_MS = 3_000
+
 export default function BackendStatus({ className }) {
   const [state, setState] = useState({ status: 'checking' })
 
   useEffect(() => {
     let alive = true
-    api.health()
-      .then((h) => alive && setState({ status: 'up', health: h }))
-      .catch((err) => alive && setState({
-        status: 'down',
-        message: err.message,
-        mixed: err.detail === 'mixed-content',
-      }))
+    const started = Date.now()
+
+    const attempt = () => {
+      api.health(ATTEMPT_TIMEOUT_MS)
+        .then((h) => alive && setState({ status: 'up', health: h }))
+        .catch((err) => {
+          if (!alive) return
+          const mixed = err.detail === 'mixed-content'
+          // Mixed content is a browser rule, not a delay: waiting cannot fix it.
+          if (mixed || Date.now() - started >= WAKE_BUDGET_MS) {
+            setState({ status: 'down', message: err.message, mixed })
+            return
+          }
+          setState({ status: 'waking' })
+          setTimeout(() => alive && attempt(), RETRY_GAP_MS)
+        })
+    }
+    attempt()
+
     return () => { alive = false }
   }, [])
 
-  if (state.status === 'checking') {
+  if (state.status === 'checking' || state.status === 'waking') {
     return (
       <p className={cn('flex items-center gap-1.5 text-[12.5px] text-slate', className)}>
         <Loader2 size={12} className="animate-spin" aria-hidden="true" />
-        Checking for the analysis engine…
+        {state.status === 'checking'
+          ? 'Checking for the analysis engine…'
+          : 'Waking the analysis engine. It sleeps when idle and can take up to a minute to start…'}
       </p>
     )
   }
