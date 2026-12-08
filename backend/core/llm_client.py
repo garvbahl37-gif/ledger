@@ -101,6 +101,19 @@ def _call_ollama(system_prompt, user_prompt, temperature, max_tokens,
     return text, int(tokens)
 
 
+def _failure(where, e):
+    """
+    A client-safe line for one provider's failure.
+
+    The pipeline streams the final error to the browser, so it carries only
+    fixed facts: where, which status, which exception class. The provider's
+    own message stays in the server log, written by the warning at each site.
+    """
+    status = getattr(e, "status_code", None) or getattr(
+        getattr(e, "response", None), "status_code", None)
+    return f"{where}: " + (f"HTTP {status}" if status else type(e).__name__)
+
+
 def call_llm(
     system_prompt: str,
     user_prompt: str,
@@ -176,7 +189,7 @@ def call_llm(
                     if attempt < retries - 1:
                         time.sleep(2 ** attempt)
                     else:
-                        failures.append(f"{ollama['label']}/{model_name}: {e}")
+                        failures.append(_failure(f"{ollama['label']}/{model_name}", e))
 
             if not unavailable:
                 # The model exists but kept erroring; another candidate will not help.
@@ -227,7 +240,7 @@ def call_llm(
                 # A retired model or a bad key will not recover on retry.
                 status = getattr(e, "status_code", None)
                 if status in (401, 403, 404) or attempt == retries - 1:
-                    failures.append(f"groq/{GROQ_MODEL}: {e}")
+                    failures.append(_failure(f"groq/{GROQ_MODEL}", e))
                     break
                 time.sleep(2 ** attempt)
 
@@ -261,7 +274,7 @@ def call_llm(
             except Exception as e:
                 logger.warning(f"[Gemini] attempt {attempt+1} failed: {e}")
                 if attempt == retries - 1:
-                    failures.append(f"gemini: {e}")
+                    failures.append(_failure("gemini", e))
                     break
                 time.sleep(2 ** attempt)
 
@@ -269,7 +282,8 @@ def call_llm(
     if failures:
         raise RuntimeError(
             "Every configured model provider failed:\n  "
-            + "\n  ".join(f[:300] for f in failures)
+            + "\n  ".join(failures)
+            + "\nThe server log has each provider's full response."
         )
     raise RuntimeError(
         "No model available. Set one of these in backend/.env:\n"
